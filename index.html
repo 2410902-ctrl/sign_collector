@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>수어 데이터 수집기</title>
+  <style>
+    :root {
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: #172026;
+      background: #f4f7f8;
+    }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      grid-template-columns: minmax(320px, 420px) 1fr;
+    }
+    aside {
+      padding: 24px;
+      background: #ffffff;
+      border-right: 1px solid #d7e0e4;
+    }
+    main {
+      display: grid;
+      place-items: center;
+      padding: 24px;
+    }
+    h1 {
+      margin: 0 0 18px;
+      font-size: 24px;
+      letter-spacing: 0;
+    }
+    label {
+      display: block;
+      margin: 16px 0 6px;
+      font-weight: 700;
+    }
+    input, select {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 11px 12px;
+      border: 1px solid #b8c6cc;
+      border-radius: 6px;
+      font-size: 16px;
+    }
+    button {
+      width: 100%;
+      margin-top: 18px;
+      padding: 12px;
+      border: 0;
+      border-radius: 6px;
+      background: #176b87;
+      color: white;
+      font-size: 16px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+    button:disabled {
+      cursor: not-allowed;
+      opacity: 0.55;
+    }
+    .status {
+      margin-top: 18px;
+      min-height: 72px;
+      padding: 14px;
+      border-radius: 6px;
+      background: #eef5f7;
+      line-height: 1.45;
+      white-space: pre-line;
+    }
+    .video-wrap {
+      position: relative;
+      width: min(100%, 960px);
+      aspect-ratio: 4 / 3;
+      background: #0c1114;
+      border-radius: 8px;
+      overflow: hidden;
+      box-shadow: 0 18px 50px rgba(23, 32, 38, 0.18);
+    }
+    video, canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+    }
+    canvas {
+      z-index: 1;
+      pointer-events: none;
+    }
+    .counter {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      color: white;
+      font-size: clamp(56px, 9vw, 104px);
+      font-weight: 900;
+      text-shadow: 0 4px 24px rgba(0, 0, 0, 0.55);
+      pointer-events: none;
+    }
+    @media (max-width: 860px) {
+      body {
+        grid-template-columns: 1fr;
+      }
+      aside {
+        border-right: 0;
+        border-bottom: 1px solid #d7e0e4;
+      }
+    }
+  </style>
+</head>
+<body>
+  <aside>
+    <h1>수어 데이터 수집기</h1>
+    <label for="labelInput">단어 이름</label>
+    <input id="labelInput" autocomplete="off" placeholder="예: 안녕하세요">
+    <label for="userInput">사용자 이름</label>
+    <input id="userInput" autocomplete="off" placeholder="예: user01">
+    <label for="cameraSelect">카메라</label>
+    <select id="cameraSelect">
+      <option value="">기본 카메라</option>
+    </select>
+    <button id="recordButton" disabled>녹화 시작</button>
+    <div id="status" class="status">카메라와 MediaPipe를 준비하는 중입니다.</div>
+  </aside>
+
+  <main>
+    <div class="video-wrap">
+      <video id="inputVideo" playsinline muted></video>
+      <canvas id="outputCanvas"></canvas>
+      <div id="counter" class="counter"></div>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic/holistic.js"></script>
+  <script>
+    const FRAME_COUNT = 60;
+    const FEATURE_COUNT = 258;
+    const POSE_LANDMARKS = 33;
+    const HAND_LANDMARKS = 21;
+
+    const videoElement = document.getElementById("inputVideo");
+    const canvasElement = document.getElementById("outputCanvas");
+    const canvasCtx = canvasElement.getContext("2d");
+    const recordButton = document.getElementById("recordButton");
+    const labelInput = document.getElementById("labelInput");
+    const userInput = document.getElementById("userInput");
+    const cameraSelect = document.getElementById("cameraSelect");
+    const statusBox = document.getElementById("status");
+    const counterBox = document.getElementById("counter");
+
+    let isRecording = false;
+    let recordedRows = [];
+    let latestFeatures = new Array(FEATURE_COUNT).fill(0);
+    let cameraStream = null;
+    let cameraLoopActive = false;
+
+    function buildHeader() {
+      const columns = ["frame_idx", "label", "user"];
+      for (let i = 0; i < POSE_LANDMARKS; i += 1) {
+        columns.push(`pose_${i}_x`, `pose_${i}_y`, `pose_${i}_z`, `pose_${i}_v`);
+      }
+      for (const side of ["left_hand", "right_hand"]) {
+        for (let i = 0; i < HAND_LANDMARKS; i += 1) {
+          columns.push(`${side}_${i}_x`, `${side}_${i}_y`, `${side}_${i}_z`);
+        }
+      }
+      return columns;
+    }
+
+    function csvEscape(value) {
+      const text = String(value ?? "");
+      if (/[",\n\r]/.test(text)) {
+        return `"${text.replaceAll('"', '""')}"`;
+      }
+      return text;
+    }
+
+    function sanitizeFilenamePart(text) {
+      return String(text).trim().replace(/[\\/:*?"<>|]+/g, "_").replace(/\s+/g, "_") || "unknown";
+    }
+
+    function distance3d(a, b) {
+      return Math.hypot(a.x - b.x, a.y - b.y, (a.z ?? 0) - (b.z ?? 0));
+    }
+
+    function normalizeLandmark(lm, origin, scale) {
+      return [
+        ((lm.x ?? 0) - origin.x) / scale,
+        ((lm.y ?? 0) - origin.y) / scale,
+        ((lm.z ?? 0) - origin.z) / scale
+      ];
+    }
+
+    function extractNormalizedFeatures(results) {
+      const pose = results.poseLandmarks;
+      const leftHand = results.leftHandLandmarks;
+      const rightHand = results.rightHandLandmarks;
+      const zeros = new Array(FEATURE_COUNT).fill(0);
+
+      if (!pose || !pose[11] || !pose[12]) {
+        return zeros;
+      }
+
+      const leftShoulder = pose[11];
+      const rightShoulder = pose[12];
+      const shouldersVisible =
+        (leftShoulder.visibility ?? 1) > 0.3 &&
+        (rightShoulder.visibility ?? 1) > 0.3;
+      const shoulderDistance = distance3d(leftShoulder, rightShoulder);
+
+      if (!shouldersVisible || !Number.isFinite(shoulderDistance) || shoulderDistance < 1e-6) {
+        return zeros;
+      }
+
+      const origin = {
+        x: (leftShoulder.x + rightShoulder.x) / 2,
+        y: (leftShoulder.y + rightShoulder.y) / 2,
+        z: ((leftShoulder.z ?? 0) + (rightShoulder.z ?? 0)) / 2
+      };
+
+      const features = [];
+      for (let i = 0; i < POSE_LANDMARKS; i += 1) {
+        const lm = pose[i];
+        if (!lm) {
+          features.push(0, 0, 0, 0);
+          continue;
+        }
+        features.push(...normalizeLandmark(lm, origin, shoulderDistance), lm.visibility ?? 0);
+      }
+
+      for (const hand of [leftHand, rightHand]) {
+        for (let i = 0; i < HAND_LANDMARKS; i += 1) {
+          const lm = hand?.[i];
+          if (!lm) {
+            features.push(0, 0, 0);
+            continue;
+          }
+          features.push(...normalizeLandmark(lm, origin, shoulderDistance));
+        }
+      }
+
+      return features;
+    }
+
+    function drawRawSkeleton(results) {
+      const width = videoElement.videoWidth || 960;
+      const height = videoElement.videoHeight || 720;
+      if (canvasElement.width !== width || canvasElement.height !== height) {
+        canvasElement.width = width;
+        canvasElement.height = height;
+      }
+
+      canvasCtx.save();
+      canvasCtx.clearRect(0, 0, width, height);
+      canvasCtx.drawImage(results.image, 0, 0, width, height);
+
+      drawConnectors(canvasCtx, results.poseLandmarks, POSE_CONNECTIONS, { color: "#35d0a2", lineWidth: 5 });
+      drawLandmarks(canvasCtx, results.poseLandmarks, { color: "#ffffff", fillColor: "#176b87", lineWidth: 2, radius: 4 });
+      drawConnectors(canvasCtx, results.leftHandLandmarks, HAND_CONNECTIONS, { color: "#ffd166", lineWidth: 3 });
+      drawLandmarks(canvasCtx, results.leftHandLandmarks, { color: "#ffffff", fillColor: "#ffb703", lineWidth: 2, radius: 3 });
+      drawConnectors(canvasCtx, results.rightHandLandmarks, HAND_CONNECTIONS, { color: "#ef476f", lineWidth: 3 });
+      drawLandmarks(canvasCtx, results.rightHandLandmarks, { color: "#ffffff", fillColor: "#ef476f", lineWidth: 2, radius: 3 });
+      drawShoulderReference(results.poseLandmarks, width, height);
+      canvasCtx.restore();
+    }
+
+    function drawShoulderReference(poseLandmarks, width, height) {
+      const leftShoulder = poseLandmarks?.[11];
+      const rightShoulder = poseLandmarks?.[12];
+      if (!leftShoulder || !rightShoulder) return;
+
+      const lx = leftShoulder.x * width;
+      const ly = leftShoulder.y * height;
+      const rx = rightShoulder.x * width;
+      const ry = rightShoulder.y * height;
+      const cx = (lx + rx) / 2;
+      const cy = (ly + ry) / 2;
+
+      canvasCtx.save();
+      canvasCtx.strokeStyle = "#00e5ff";
+      canvasCtx.fillStyle = "#00e5ff";
+      canvasCtx.lineWidth = 4;
+      canvasCtx.beginPath();
+      canvasCtx.moveTo(lx, ly);
+      canvasCtx.lineTo(rx, ry);
+      canvasCtx.stroke();
+      canvasCtx.beginPath();
+      canvasCtx.arc(cx, cy, 7, 0, Math.PI * 2);
+      canvasCtx.fill();
+      canvasCtx.restore();
+    }
+
+    function downloadCsv(label, user, rows) {
+      const header = buildHeader();
+      const csvLines = [header.join(",")];
+      for (const row of rows) {
+        csvLines.push(row.map(csvEscape).join(","));
+      }
+      const csv = csvLines.join("\n");
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const timestamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..+/, "");
+      const filename = `${sanitizeFilenamePart(label)}_${sanitizeFilenamePart(user)}_${timestamp}.csv`;
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    function sleep(ms) {
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    async function startRecording() {
+      const label = labelInput.value.trim();
+      const user = userInput.value.trim();
+      if (!label || !user) {
+        statusBox.textContent = "단어 이름과 사용자 이름을 모두 입력하세요.";
+        return;
+      }
+
+      recordButton.disabled = true;
+      for (let n = 3; n > 0; n -= 1) {
+        counterBox.textContent = n;
+        statusBox.textContent = `${n}초 후 녹화를 시작합니다.`;
+        await sleep(1000);
+      }
+      counterBox.textContent = "REC";
+
+      recordedRows = [];
+      isRecording = true;
+      statusBox.textContent = `녹화 중: 0 / ${FRAME_COUNT} 프레임`;
+    }
+
+    function maybeCaptureFrame() {
+      if (!isRecording) return;
+
+      const frameIdx = recordedRows.length;
+      recordedRows.push([frameIdx, labelInput.value.trim(), userInput.value.trim(), ...latestFeatures]);
+      statusBox.textContent = `녹화 중: ${recordedRows.length} / ${FRAME_COUNT} 프레임`;
+
+      if (recordedRows.length >= FRAME_COUNT) {
+        isRecording = false;
+        counterBox.textContent = "";
+        downloadCsv(labelInput.value.trim(), userInput.value.trim(), recordedRows);
+        statusBox.textContent = `CSV 저장 완료: ${FRAME_COUNT} 프레임\n다음 단어를 입력하고 다시 녹화할 수 있습니다.`;
+        recordButton.disabled = false;
+      }
+    }
+
+    const holistic = new Holistic({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/holistic/${file}`
+    });
+
+    holistic.setOptions({
+      modelComplexity: 1,
+      smoothLandmarks: true,
+      enableSegmentation: false,
+      refineFaceLandmarks: false,
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+
+    holistic.onResults((results) => {
+      latestFeatures = extractNormalizedFeatures(results);
+      drawRawSkeleton(results);
+      maybeCaptureFrame();
+    });
+
+    function stopCamera() {
+      cameraLoopActive = false;
+      if (cameraStream) {
+        cameraStream.getTracks().forEach((track) => track.stop());
+        cameraStream = null;
+      }
+      videoElement.srcObject = null;
+    }
+
+    function cameraConstraints(deviceId, width, height) {
+      const video = {
+        facingMode: "user",
+        frameRate: { ideal: 30, max: 30 }
+      };
+      if (deviceId) video.deviceId = { exact: deviceId };
+      if (width && height) {
+        video.width = { ideal: width };
+        video.height = { ideal: height };
+      }
+      return { audio: false, video };
+    }
+
+    async function refreshCameraList() {
+      if (!navigator.mediaDevices?.enumerateDevices) return;
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cameras = devices.filter((device) => device.kind === "videoinput");
+      const currentValue = cameraSelect.value;
+      cameraSelect.innerHTML = '<option value="">기본 카메라</option>';
+      cameras.forEach((camera, index) => {
+        const option = document.createElement("option");
+        option.value = camera.deviceId;
+        option.textContent = camera.label || `카메라 ${index + 1}`;
+        cameraSelect.appendChild(option);
+      });
+      if ([...cameraSelect.options].some((option) => option.value === currentValue)) {
+        cameraSelect.value = currentValue;
+      }
+    }
+
+    async function openCamera(deviceId = "") {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error("이 브라우저는 카메라 API를 지원하지 않습니다.");
+      }
+
+      stopCamera();
+      const attempts = [
+        cameraConstraints(deviceId, 640, 480),
+        cameraConstraints(deviceId, 1280, 720),
+        cameraConstraints("", 640, 480),
+        { audio: false, video: true }
+      ];
+      let lastError = null;
+
+      for (const constraints of attempts) {
+        try {
+          cameraStream = await navigator.mediaDevices.getUserMedia(constraints);
+          videoElement.srcObject = cameraStream;
+          await videoElement.play();
+          await refreshCameraList();
+          return;
+        } catch (error) {
+          lastError = error;
+          if (cameraStream) stopCamera();
+        }
+      }
+
+      throw lastError;
+    }
+
+    async function startHolisticLoop() {
+      cameraLoopActive = true;
+      while (cameraLoopActive && cameraStream) {
+        if (videoElement.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+          await holistic.send({ image: videoElement });
+        }
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      }
+    }
+
+    async function startCamera(deviceId = "") {
+      recordButton.disabled = true;
+      statusBox.textContent = "카메라를 여는 중입니다.";
+      try {
+        await openCamera(deviceId);
+        statusBox.textContent = "준비 완료. 단어와 사용자 이름을 입력한 뒤 녹화하세요.";
+        recordButton.disabled = false;
+        startHolisticLoop();
+      } catch (error) {
+        console.error(error);
+        const secureHint = location.protocol === "file:"
+          ? " Chrome에서는 이 폴더를 로컬 서버(http://localhost)로 열어 주세요."
+          : "";
+        statusBox.textContent = `카메라를 시작하지 못했습니다: ${error.name || error.message}. 다른 앱에서 카메라를 쓰고 있으면 종료하고, 카메라 선택을 바꿔 보세요.${secureHint}`;
+      }
+    }
+
+    recordButton.addEventListener("click", startRecording);
+    cameraSelect.addEventListener("change", () => startCamera(cameraSelect.value));
+    startCamera();
+  </script>
+</body>
+</html>
